@@ -1,0 +1,1106 @@
+<script>
+/* ==========================================================
+   SI-KONDATA — client logic
+   ========================================================== */
+
+/* ---------------------------------------------------------------
+   MODE HOSTING TERPISAH (mis. GitHub Pages) — WAJIB DIISI
+   ---------------------------------------------------------------
+   Kalau file ini dibuka LANGSUNG dari dalam Apps Script (lewat
+   doGet Code.gs), google.script.run sudah otomatis tersedia dan
+   baris di bawah ini TIDAK dipakai sama sekali.
+
+   Tapi kalau Index.html/CSS.html/JavaScript.html ini di-hosting
+   sebagai file statis di luar Apps Script (GitHub Pages, dst),
+   google.script.run tidak ada -- maka isi SCRIPT_URL di bawah ini
+   dengan Web App URL hasil "Deploy > New deployment > Web app" dari
+   project Apps Script Anda (URL yang berakhiran /exec), dan seluruh
+   pemanggilan google.script.run.xxx() di file ini akan otomatis
+   diarahkan lewat fetch() ke URL tersebut, tanpa perlu ubah kode
+   lain di bawah.
+   --------------------------------------------------------------- */
+const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbzjnjSizlknv3sfSbFtHajEuyvIsjsohZwi8_XDgJVXbFjg_fhVM4unYXuM3U6ZfbmQoA/exec';
+
+if (typeof google === 'undefined' || !google.script || !google.script.run) {
+  (function () {
+    function callServer_(fnName, args, successHandler, failureHandler) {
+      if (!SCRIPT_URL || SCRIPT_URL.indexOf('TEMPEL_') === 0) {
+        const err = new Error('SCRIPT_URL belum diisi di JavaScript.html — tempel Web App URL Apps Script Anda dulu.');
+        console.error(err.message);
+        if (failureHandler) failureHandler(err);
+        return;
+      }
+      fetch(SCRIPT_URL, {
+        method: 'POST',
+        // Sengaja pakai text/plain (BUKAN application/json) supaya browser
+        // mengirim "simple request" tanpa preflight OPTIONS, karena Apps
+        // Script Web App tidak mengimplementasikan doOptions().
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify({ fn: fnName, args: args })
+      })
+        .then(function (res) { return res.json(); })
+        .then(function (data) {
+          if (data && data.__error) {
+            if (failureHandler) failureHandler(new Error(data.message || 'Terjadi kesalahan di server.'));
+          } else if (successHandler) {
+            successHandler(data);
+          }
+        })
+        .catch(function (err) {
+          if (failureHandler) failureHandler(err);
+        });
+    }
+
+    function makeRunner_(successHandler, failureHandler) {
+      return new Proxy({}, {
+        get: function (_target, prop) {
+          if (prop === 'withSuccessHandler') {
+            return function (cb) { return makeRunner_(cb, failureHandler); };
+          }
+          if (prop === 'withFailureHandler') {
+            return function (cb) { return makeRunner_(successHandler, cb); };
+          }
+          if (prop === 'withUserObject') {
+            // Tidak didukung dalam mode fetch; no-op supaya chaining tidak error.
+            return function () { return makeRunner_(successHandler, failureHandler); };
+          }
+          return function () {
+            const args = Array.prototype.slice.call(arguments);
+            callServer_(prop, args, successHandler, failureHandler);
+          };
+        }
+      });
+    }
+
+    window.google = window.google || {};
+    window.google.script = window.google.script || {};
+    window.google.script.run = makeRunner_(null, null);
+    // host.close() dipakai beberapa template Apps Script untuk menutup dialog;
+    // di luar Apps Script ini tidak relevan, jadi dibuat no-op saja.
+    window.google.script.host = window.google.script.host || { close: function () {} };
+  })();
+}
+
+let SESSION = null; // {username, role, nama, akses: 'ALL' | [wilayah,...]}
+let KATEGORI_LIST = [];
+let KABKOTA_LIST = [];
+let BULAN_LIST = [];
+const PROVINSI_LABEL_DEFAULT = 'Provinsi NTT';
+let PROVINSI_LABEL = PROVINSI_LABEL_DEFAULT;
+
+const ICONS = {
+  beranda: '⌂', agregat: '🗂', provinsi: '🏛', kabkota: '📍',
+  siak: '📄', upload: '⬆', folder: '📁', file: '📃', users: '👥', search: '🔎', settings: '⚙'
+};
+
+/* ---------------- INIT ---------------- */
+window.addEventListener('DOMContentLoaded', function () {
+  bindLoginForm();
+  bindLogout();
+  bindMenuToggle();
+  bindSearchBar();
+  loadAppLogo();
+
+  const saved = sessionStorage.getItem('sikondata_session');
+  if (saved) {
+    SESSION = JSON.parse(saved);
+    enterApp();
+  }
+});
+
+function loadAppLogo() {
+  const cached = sessionStorage.getItem('sikondata_logo');
+  if (cached) { applyLogo(JSON.parse(cached)); return; }
+  google.script.run
+    .withSuccessHandler(function (res) {
+      if (res.success) {
+        sessionStorage.setItem('sikondata_logo', JSON.stringify(res));
+        applyLogo(res);
+      }
+    })
+    .withFailureHandler(function () { /* biarkan tampil "SK" bila gagal memuat logo */ })
+    .getAppLogo();
+}
+
+function applyLogo(res) {
+  const dataUrl = 'data:' + res.mimeType + ';base64,' + res.base64;
+  ['login-mark', 'sidebar-mark'].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = '<img src="' + dataUrl + '" alt="Logo">';
+  });
+}
+
+/* ---------------- LOGIN ---------------- */
+function bindLoginForm() {
+  document.getElementById('login-form').addEventListener('submit', doLogin);
+  document.getElementById('login-btn').addEventListener('click', doLogin);
+  bindPasswordToggle();
+}
+
+function bindPasswordToggle() {
+  const btn = document.getElementById('toggle-password');
+  const input = document.getElementById('login-password');
+  if (!btn || !input) return;
+  btn.addEventListener('click', function () {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    btn.classList.toggle('active', show);
+  });
+}
+
+function doLogin(e) {
+  if (e) e.preventDefault();
+  const username = document.getElementById('login-username').value.trim();
+  const password = document.getElementById('login-password').value.trim();
+  const errBox = document.getElementById('login-error');
+  errBox.style.display = 'none';
+  if (!username || !password) return;
+
+  const btn = document.getElementById('login-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Memeriksa...';
+
+  google.script.run
+    .withSuccessHandler(function (res) {
+      btn.disabled = false;
+      btn.innerHTML = 'Masuk';
+      if (res.success) {
+        SESSION = { username: res.username, role: res.role, nama: res.nama, akses: res.akses };
+        sessionStorage.setItem('sikondata_session', JSON.stringify(SESSION));
+        enterApp();
+      } else {
+        errBox.textContent = res.message || 'Login gagal.';
+        errBox.style.display = 'block';
+      }
+    })
+    .withFailureHandler(function (err) {
+      btn.disabled = false;
+      btn.innerHTML = 'Masuk';
+      errBox.textContent = 'Terjadi kesalahan: ' + err.message;
+      errBox.style.display = 'block';
+    })
+    .login(username, password);
+}
+
+function bindLogout() {
+  document.getElementById('logout-btn').addEventListener('click', function () {
+    sessionStorage.removeItem('sikondata_session');
+    SESSION = null;
+    document.getElementById('app-screen').style.display = 'none';
+    document.getElementById('login-screen').style.display = 'flex';
+    document.getElementById('login-username').value = '';
+    document.getElementById('login-password').value = '';
+    document.getElementById('login-password').type = 'password';
+    const eyeBtn = document.getElementById('toggle-password');
+    if (eyeBtn) eyeBtn.classList.remove('active');
+  });
+}
+
+function bindMenuToggle() {
+  document.getElementById('menu-toggle').addEventListener('click', function () {
+    document.getElementById('sidebar').classList.toggle('mobile-open');
+  });
+}
+
+function bindSearchBar() {
+  const input = document.getElementById('global-search');
+  if (!input) return;
+  let timer;
+  input.addEventListener('input', function () {
+    clearTimeout(timer);
+    const q = input.value.trim();
+    timer = setTimeout(function () {
+      if (q.length >= 2) navigate('search', { query: q });
+    }, 350);
+  });
+  input.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { clearTimeout(timer); navigate('search', { query: input.value.trim() }); }
+  });
+}
+
+/* ---------------- ENTER APP ---------------- */
+function enterApp() {
+  document.getElementById('login-screen').style.display = 'none';
+  document.getElementById('app-screen').style.display = 'block';
+  document.getElementById('sidebar-username').textContent = SESSION.nama || SESSION.username;
+  const roleBadge = document.getElementById('sidebar-role');
+  roleBadge.textContent = SESSION.role === 'admin' ? 'Admin' : 'User Reguler';
+  roleBadge.className = 'role-badge' + (SESSION.role === 'admin' ? ' admin' : '');
+
+  // referensi (kategori/kabkota/bulan) di-cache di sessionStorage supaya
+  // tidak perlu round-trip ke server lagi selama sesi masih berjalan
+  const cachedRef = sessionStorage.getItem('sikondata_ref');
+  if (cachedRef) {
+    applyReferenceData(JSON.parse(cachedRef));
+    buildMenu();
+    navigate('beranda');
+  } else {
+    showFullLoader('Memuat referensi data...');
+    google.script.run
+      .withSuccessHandler(function (ref) {
+        sessionStorage.setItem('sikondata_ref', JSON.stringify(ref));
+        applyReferenceData(ref);
+        hideFullLoader();
+        buildMenu();
+        navigate('beranda');
+      })
+      .withFailureHandler(handleServerError)
+      .getReferenceData();
+  }
+}
+
+function applyReferenceData(ref) {
+  KATEGORI_LIST = ref.kategori;
+  KABKOTA_LIST = ref.kabkota;
+  BULAN_LIST = ref.bulan;
+  PROVINSI_LABEL = ref.provinsiLabel || PROVINSI_LABEL_DEFAULT;
+}
+
+function handleServerError(err) {
+  hideFullLoader();
+  showToast('Kesalahan server: ' + err.message, 'error');
+}
+
+function canAccessWilayah(wilayah) {
+  return SESSION.akses === 'ALL' || (Array.isArray(SESSION.akses) && SESSION.akses.indexOf(wilayah) !== -1);
+}
+
+/* ---------------- BUILD SIDEBAR MENU ---------------- */
+function buildMenu() {
+  const el = document.getElementById('menu-container');
+  const isAdmin = SESSION.role === 'admin';
+  let html = '';
+
+  html += menuLink('beranda', ICONS.beranda, 'Beranda', "navigate('beranda')");
+
+  const agregatLabel = isAdmin ? 'Arsip Data Agregat Kependudukan' : 'Data Agregat Kependudukan';
+  const visibleKabkota = KABKOTA_LIST.filter(function (k, i) { return canAccessWilayah(k); });
+  const provAccess = canAccessWilayah(PROVINSI_LABEL);
+
+  if (provAccess || visibleKabkota.length) {
+    html += '<div class="menu-item">';
+    html += '<a href="#" class="menu-link" onclick="toggleSubmenu(this);return false;">' +
+            '<span class="ico">' + ICONS.agregat + '</span>' + agregatLabel +
+            '<span class="chev">▶</span></a>';
+    html += '<div class="submenu">';
+
+    if (provAccess) {
+      html += menuLink('agregat-provinsi', ICONS.provinsi, PROVINSI_LABEL,
+        "navigate('agregat', {wilayah:'" + esc(PROVINSI_LABEL) + "'})");
+    }
+
+    if (visibleKabkota.length) {
+      html += '<div class="menu-item">';
+      html += '<a href="#" class="menu-link" onclick="toggleSubmenu(this);return false;">' +
+              '<span class="ico">' + ICONS.kabkota + '</span>Kab/Kota' +
+              '<span class="chev">▶</span></a>';
+      html += '<div class="submenu">';
+      KABKOTA_LIST.forEach(function (kab, idx) {
+        if (!canAccessWilayah(kab)) return;
+        html += menuLink('agregat-kab-' + idx, '', (idx + 1) + '. ' + kab,
+          "navigate('agregat', {wilayah:'" + esc(kab) + "'})");
+      });
+      html += '</div></div>';
+    }
+    html += '</div></div>';
+  }
+
+  html += menuLink('siak', ICONS.siak, 'Arsip Konsolidasi User SIAK', "navigate('siak')");
+
+  if (isAdmin) {
+    html += menuLink('upload', ICONS.upload, 'Upload Data', "navigate('upload')");
+    html += menuLink('users', ICONS.users, 'Kelola Pengguna &amp; Hak Akses', "navigate('users')");
+    html += menuLink('settings', ICONS.settings, 'Pengaturan Aplikasi', "navigate('settings')");
+  }
+
+  el.innerHTML = html;
+}
+
+function menuLink(id, ico, label, onclick) {
+  return '<div class="menu-item"><a href="#" class="menu-link" data-nav="' + id + '" ' +
+    'onclick="' + onclick + ';setActive(this);return false;">' +
+    (ico ? '<span class="ico">' + ico + '</span>' : '<span class="ico"></span>') +
+    label + '</a></div>';
+}
+
+function toggleSubmenu(linkEl) {
+  linkEl.classList.toggle('open');
+  linkEl.nextElementSibling.classList.toggle('open');
+}
+
+function setActive(linkEl) {
+  document.querySelectorAll('.menu-link').forEach(function (a) { a.classList.remove('active'); });
+  linkEl.classList.add('active');
+  let parent = linkEl.closest('.submenu');
+  while (parent) {
+    parent.classList.add('open');
+    const parentLink = parent.previousElementSibling;
+    if (parentLink) parentLink.classList.add('open');
+    parent = parent.parentElement.closest('.submenu');
+  }
+  if (window.innerWidth <= 860) document.getElementById('sidebar').classList.remove('mobile-open');
+}
+
+function esc(s) { return String(s).replace(/'/g, "\\'"); }
+
+/* ---------------- ROUTER ---------------- */
+function navigate(page, params) {
+  params = params || {};
+  const bc = document.getElementById('breadcrumb');
+  const title = document.getElementById('page-title');
+  const search = document.getElementById('global-search');
+  if (page !== 'search' && search) search.value = '';
+
+  if (page === 'beranda') {
+    title.textContent = 'Beranda'; bc.innerHTML = '<b>Beranda</b>';
+    renderBeranda();
+  } else if (page === 'agregat') {
+    title.textContent = params.wilayah;
+    bc.innerHTML = 'Arsip Data Agregat Kependudukan / <b>' + params.wilayah + '</b>';
+    renderKategoriFolders(params.wilayah);
+  } else if (page === 'kategori-files') {
+    title.textContent = params.kategori;
+    bc.innerHTML = 'Arsip Data Agregat Kependudukan / ' + params.wilayah + ' / <b>' + params.kategori + '</b>';
+    renderFileList(params.wilayah, params.kategori);
+  } else if (page === 'siak') {
+    title.textContent = 'Arsip Konsolidasi User SIAK'; bc.innerHTML = '<b>Arsip Konsolidasi User SIAK</b>';
+    renderSiakFiles();
+  } else if (page === 'upload') {
+    title.textContent = 'Upload Data'; bc.innerHTML = '<b>Upload Data</b>';
+    renderUploadForm();
+  } else if (page === 'users') {
+    title.textContent = 'Kelola Pengguna & Hak Akses'; bc.innerHTML = '<b>Kelola Pengguna &amp; Hak Akses</b>';
+    renderUserManagement();
+  } else if (page === 'settings') {
+    title.textContent = 'Pengaturan Aplikasi'; bc.innerHTML = '<b>Pengaturan Aplikasi</b>';
+    renderSettings();
+  } else if (page === 'search') {
+    title.textContent = 'Hasil Pencarian'; bc.innerHTML = 'Pencarian / <b>"' + params.query + '"</b>';
+    renderSearchResults(params.query);
+  }
+}
+
+/* ---------------- BERANDA ---------------- */
+function renderBeranda() {
+  const main = document.getElementById('main-content');
+  main.innerHTML = loaderInline('Memuat statistik arsip...');
+
+  google.script.run
+    .withSuccessHandler(function (stats) {
+      let html = '<div class="stat-grid">';
+      html += statCard(stats.totalFile, 'Total Dokumen Agregat', '');
+      html += statCard(stats.totalSiak, 'Dokumen Konsolidasi SIAK', 'accent');
+      html += statCard(stats.totalWilayah, 'Wilayah Terpantau', 'accent2');
+      html += statCard(Object.keys(stats.perKategori).length, 'Kategori Data', 'accent3');
+      html += '</div>';
+
+      html += '<div class="panel"><h3>Jumlah Dokumen per Kategori Data</h3><table class="dtable"><tbody>';
+      const maxKat = Math.max.apply(null, Object.values(stats.perKategori).concat([1]));
+      Object.keys(stats.perKategori).forEach(function (k) {
+        const n = stats.perKategori[k];
+        const pct = Math.round((n / maxKat) * 100);
+        html += '<tr><td style="width:280px;">' + k + '</td>' +
+          '<td><div class="bar-track"><div class="bar-fill" style="width:' + pct + '%"></div></div></td>' +
+          '<td style="width:50px;text-align:right;font-weight:700;">' + n + '</td></tr>';
+      });
+      html += '</tbody></table></div>';
+
+      html += '<div class="panel"><h3>Jumlah Dokumen per Wilayah</h3><table class="dtable"><thead><tr>' +
+        '<th>Wilayah</th><th style="text-align:right;">Jumlah Dokumen</th></tr></thead><tbody>';
+      stats.perWilayah.forEach(function (w) {
+        html += '<tr><td>' + w.wilayah + '</td><td style="text-align:right;font-weight:700;">' + w.jumlah + '</td></tr>';
+      });
+      html += '</tbody></table></div>';
+      main.innerHTML = html;
+    })
+    .withFailureHandler(function (err) { main.innerHTML = errorBox(err.message); })
+    .getDashboardStats(SESSION.username);
+}
+
+function statCard(num, lbl, accentClass) {
+  return '<div class="stat-card ' + (accentClass || '') + '">' +
+    '<div class="num">' + num + '</div><div class="lbl">' + lbl + '</div></div>';
+}
+
+/* ---------------- 10 FOLDER KATEGORI ---------------- */
+function renderKategoriFolders(wilayah) {
+  const main = document.getElementById('main-content');
+  let html = '<div class="folder-grid">';
+  KATEGORI_LIST.forEach(function (kat) {
+    html += '<div class="folder-card" onclick="navigate(\'kategori-files\',' +
+      '{wilayah:\'' + esc(wilayah) + '\',kategori:\'' + esc(kat) + '\'})">' +
+      '<div class="folder-ico">' + ICONS.folder + '</div>' +
+      '<div class="folder-name">' + kat + '</div>' +
+      '<div class="folder-count">Folder dokumen</div></div>';
+  });
+  html += '</div>';
+  main.innerHTML = html;
+}
+
+/* ---------------- DAFTAR FILE DALAM 1 KATEGORI ---------------- */
+function renderFileList(wilayah, kategori) {
+  const main = document.getElementById('main-content');
+  main.innerHTML = loaderInline('Memuat daftar dokumen...');
+
+  google.script.run
+    .withSuccessHandler(function (res) {
+      if (res.denied) { main.innerHTML = errorBox('Anda tidak memiliki hak akses ke wilayah ini.'); return; }
+      main.innerHTML = filesPanel(res.files, wilayah, kategori);
+    })
+    .withFailureHandler(function (err) { main.innerHTML = errorBox(err.message); })
+    .getFolderContents(SESSION.username, wilayah, kategori);
+}
+
+function renderSiakFiles() {
+  const main = document.getElementById('main-content');
+  main.innerHTML = loaderInline('Memuat arsip konsolidasi SIAK...');
+  google.script.run
+    .withSuccessHandler(function (files) { main.innerHTML = filesPanel(files, null, null, true); })
+    .withFailureHandler(function (err) { main.innerHTML = errorBox(err.message); })
+    .getKonsolidasiSiakFiles();
+}
+
+function filesPanel(files, wilayah, kategori, isSiak, isSearch) {
+  const isAdmin = SESSION.role === 'admin';
+  let html = '<div class="panel">';
+  html += '<h3>' + (isSearch ? 'Hasil Pencarian' : (isSiak ? 'Dokumen Konsolidasi User SIAK' : kategori + ' — ' + wilayah)) +
+    ' <span style="font-weight:400;color:#5B6B77;font-size:12px;">(' + files.length + ' dokumen)</span></h3>';
+
+  if (!files.length) {
+    html += '<div class="empty-state"><div class="big">🗄</div>Belum ada dokumen ditemukan.</div>';
+  } else {
+    files.forEach(function (f) {
+      const tag = f.tahun ? '<span class="tag-chip">' + (f.bulan ? f.bulan + ' ' : '') + f.tahun + '</span>' : '';
+      const ctx = isSearch ? '<div class="file-meta">' + (f.jenis === 'siak' ? 'Konsolidasi SIAK' : (f.wilayah + ' / ' + f.kategori)) + '</div>' : '';
+      html += '<div class="file-row">' +
+        '<span class="file-ico">' + ICONS.file + '</span>' +
+        '<div><div class="file-name">' + f.name + ' ' + tag + '</div>' +
+        ctx +
+        '<div class="file-meta">' + formatSize(f.size) + ' &middot; ' + formatDate(f.ts || f.updated) + ' &middot; diunggah ' + (f.by || '-') + '</div></div>' +
+        '<div class="file-actions">' +
+        '<button class="btn-sm" onclick="previewFile(\'' + f.id + '\',\'' + esc(f.mime || '') + '\',\'' + esc(f.name) + '\')">Lihat</button>' +
+        '<button class="btn-sm" onclick="downloadFile(\'' + f.id + '\',\'' + esc(f.name) + '\')">Unduh</button>' +
+        (isAdmin ? '<button class="btn-sm danger" onclick="confirmDelete(\'' + f.id + '\',\'' + esc(f.name) + '\')">Hapus</button>' : '') +
+        '</div></div>';
+    });
+  }
+  html += '</div>';
+  return html;
+}
+
+function confirmDelete(fileId, fileName) {
+  if (!confirm('Hapus dokumen "' + fileName + '"? Tindakan ini tidak dapat dibatalkan.')) return;
+  showToast('Menghapus dokumen...', '');
+  google.script.run
+    .withSuccessHandler(function (res) {
+      if (res.success) {
+        showToast('Dokumen berhasil dihapus.', 'success');
+        const active = document.querySelector('.menu-link.active');
+        if (active) active.click();
+      } else {
+        showToast(res.message, 'error');
+      }
+    })
+    .withFailureHandler(function (err) { showToast('Gagal: ' + err.message, 'error'); })
+    .deleteFile(SESSION.username, fileId);
+}
+
+/* ---------------- PENCARIAN ---------------- */
+function renderSearchResults(query) {
+  const main = document.getElementById('main-content');
+  main.innerHTML = loaderInline('Mencari dokumen...');
+  document.querySelectorAll('.menu-link').forEach(function (a) { a.classList.remove('active'); });
+
+  google.script.run
+    .withSuccessHandler(function (files) { main.innerHTML = filesPanel(files, null, null, false, true); })
+    .withFailureHandler(function (err) { main.innerHTML = errorBox(err.message); })
+    .searchFiles(SESSION.username, query, {});
+}
+
+/* ---------------- UPLOAD DATA (ADMIN) ---------------- */
+let selectedFiles = [];
+
+function yearOptions() {
+  const now = new Date().getFullYear();
+  let opts = '';
+  for (let y = now + 1; y >= now - 6; y--) opts += '<option value="' + y + '">' + y + '</option>';
+  return opts;
+}
+
+function renderUploadForm() {
+  const main = document.getElementById('main-content');
+  let kabOptions = KABKOTA_LIST.map(function (k, i) {
+    return '<option value="' + esc(k) + '">' + (i + 1) + '. ' + k + '</option>';
+  }).join('');
+  let katOptions = KATEGORI_LIST.map(function (k) { return '<option value="' + esc(k) + '">' + k + '</option>'; }).join('');
+  let bulanOptions = BULAN_LIST.map(function (b) { return '<option value="' + b + '">' + b + '</option>'; }).join('');
+
+  let html = '<div class="panel upload-form">';
+  html += '<h3>Unggah Dokumen Arsip</h3>';
+
+  html += '<div class="form-row"><label>Jenis Arsip</label>' +
+    '<select id="up-type" onchange="onUploadTypeChange()">' +
+    '<option value="agregat">Data Agregat Kependudukan</option>' +
+    '<option value="siak">Konsolidasi User SIAK</option>' +
+    '</select></div>';
+
+  html += '<div id="up-wilayah-block">';
+  html += '<div class="form-row"><label>Cakupan Wilayah</label>' +
+    '<select id="up-scope" onchange="onScopeChange()">' +
+    '<option value="provinsi">' + PROVINSI_LABEL + '</option>' +
+    '<option value="kabkota">Kab/Kota</option>' +
+    '</select></div>';
+  html += '<div class="form-row" id="up-kabkota-row" style="display:none;"><label>Pilih Kab/Kota</label>' +
+    '<select id="up-kabkota">' + kabOptions + '</select></div>';
+  html += '<div class="form-row"><label>Kategori Data</label>' +
+    '<select id="up-kategori">' + katOptions + '</select></div>';
+  html += '</div>';
+
+  html += '<div class="form-row-split">' +
+    '<div class="form-row"><label>Tahun Data <span class="req">*</span></label>' +
+    '<select id="up-tahun">' + yearOptions() + '</select></div>' +
+    '<div class="form-row"><label>Bulan Data</label>' +
+    '<select id="up-bulan"><option value="">(Tidak spesifik)</option>' + bulanOptions + '</select></div>' +
+    '</div>';
+
+  html += '<div class="form-row"><label>File Dokumen</label>' +
+    '<div class="dropzone" id="dropzone">Klik untuk pilih file, atau seret file ke sini' +
+    '<div id="file-chip-holder"></div></div>' +
+    '<input type="file" id="file-input" multiple style="display:none;">' +
+    '</div>';
+
+  html += '<button class="btn-primary" id="do-upload-btn" onclick="doUpload()">Unggah Dokumen</button>';
+  html += '</div>';
+
+  main.innerHTML = html;
+  selectedFiles = [];
+  bindUploadWidgets();
+}
+
+function onUploadTypeChange() {
+  const type = document.getElementById('up-type').value;
+  document.getElementById('up-wilayah-block').style.display = (type === 'siak') ? 'none' : 'block';
+}
+function onScopeChange() {
+  const scope = document.getElementById('up-scope').value;
+  document.getElementById('up-kabkota-row').style.display = (scope === 'kabkota') ? 'block' : 'none';
+}
+function bindUploadWidgets() {
+  const dz = document.getElementById('dropzone');
+  const input = document.getElementById('file-input');
+  dz.addEventListener('click', function () { input.click(); });
+  input.addEventListener('change', function (e) { addFiles(e.target.files); });
+  dz.addEventListener('dragover', function (e) { e.preventDefault(); dz.classList.add('drag'); });
+  dz.addEventListener('dragleave', function () { dz.classList.remove('drag'); });
+  dz.addEventListener('drop', function (e) { e.preventDefault(); dz.classList.remove('drag'); addFiles(e.dataTransfer.files); });
+}
+function addFiles(fileList) {
+  selectedFiles = Array.prototype.slice.call(fileList);
+  const holder = document.getElementById('file-chip-holder');
+  holder.innerHTML = selectedFiles.map(function (f) { return '<span class="file-chip">📎 ' + f.name + '</span>'; }).join('');
+}
+
+function doUpload() {
+  if (!selectedFiles.length) { showToast('Pilih minimal satu file terlebih dahulu.', 'error'); return; }
+  const tahun = document.getElementById('up-tahun').value;
+  const bulan = document.getElementById('up-bulan').value;
+  if (!tahun) { showToast('Tahun data wajib dipilih.', 'error'); return; }
+
+  const type = document.getElementById('up-type').value;
+  let target;
+  if (type === 'siak') {
+    target = { type: 'siak' };
+  } else {
+    const scope = document.getElementById('up-scope').value;
+    const wilayah = (scope === 'provinsi') ? PROVINSI_LABEL : document.getElementById('up-kabkota').value;
+    const kategori = document.getElementById('up-kategori').value;
+    target = { type: 'agregat', wilayah: wilayah, kategori: kategori };
+  }
+
+  const btn = document.getElementById('do-upload-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Mengunggah...';
+  uploadNext(0, selectedFiles, target, { tahun: tahun, bulan: bulan }, btn);
+}
+
+function uploadNext(idx, files, target, meta, btn) {
+  if (idx >= files.length) {
+    btn.disabled = false; btn.innerHTML = 'Unggah Dokumen';
+    showToast('Semua dokumen berhasil diunggah.', 'success');
+    selectedFiles = [];
+    document.getElementById('file-chip-holder').innerHTML = '';
+    return;
+  }
+  const file = files[idx];
+  const reader = new FileReader();
+  reader.onload = function () {
+    const base64 = reader.result.split(',')[1];
+    google.script.run
+      .withSuccessHandler(function (res) {
+        if (!res.success) showToast(res.message, 'error');
+        uploadNext(idx + 1, files, target, meta, btn);
+      })
+      .withFailureHandler(function (err) {
+        showToast('Gagal mengunggah ' + file.name + ': ' + err.message, 'error');
+        uploadNext(idx + 1, files, target, meta, btn);
+      })
+      .uploadFile(SESSION.username, target, {
+        base64: base64, name: file.name, mimeType: file.type || 'application/octet-stream'
+      }, meta);
+  };
+  reader.readAsDataURL(file);
+}
+
+/* ---------------- KELOLA PENGGUNA & HAK AKSES (ADMIN) ---------------- */
+function renderUserManagement() {
+  const main = document.getElementById('main-content');
+  main.innerHTML = loaderInline('Memuat daftar pengguna...');
+
+  google.script.run
+    .withSuccessHandler(function (res) {
+      if (!res.success) { main.innerHTML = errorBox(res.message); return; }
+      main.innerHTML = userManagementHtml(res.users);
+    })
+    .withFailureHandler(function (err) { main.innerHTML = errorBox(err.message); })
+    .getUsers(SESSION.username);
+}
+
+function userManagementHtml(users) {
+  let html = '<div class="panel">';
+  html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">' +
+    '<h3 style="margin:0;">Daftar Pengguna</h3>' +
+    '<button class="btn-primary" style="width:auto;padding:9px 16px;" onclick="openUserForm()">+ Tambah Pengguna</button></div>';
+
+  html += '<table class="dtable"><thead><tr><th>Username</th><th>Nama</th><th>Role</th><th>Hak Akses Wilayah</th><th>Status</th><th></th></tr></thead><tbody>';
+  users.forEach(function (u) {
+    const aksesLabel = u.akses === 'ALL' ? 'Semua Wilayah' : String(u.akses).split(';').length + ' wilayah dipilih';
+    html += '<tr>' +
+      '<td>' + u.username + '</td>' +
+      '<td>' + u.nama + '</td>' +
+      '<td>' + (u.role === 'admin' ? 'Admin' : 'User Reguler') + '</td>' +
+      '<td>' + aksesLabel + '</td>' +
+      '<td>' + (String(u.status).toLowerCase() === 'nonaktif'
+          ? '<span style="color:#B23A2E;font-weight:700;">Nonaktif</span>'
+          : '<span style="color:#2E7D5B;font-weight:700;">Aktif</span>') + '</td>' +
+      '<td style="white-space:nowrap;">' +
+      '<button class="btn-sm" onclick="openUserForm(' + JSON.stringify(u).replace(/"/g, '&quot;') + ')">Edit</button> ' +
+      '<button class="btn-sm danger" onclick="doDeleteUser(\'' + esc(u.username) + '\')">Hapus</button>' +
+      '</td></tr>';
+  });
+  html += '</tbody></table></div>';
+  html += '<div id="user-form-panel"></div>';
+  return html;
+}
+
+function openUserForm(existing) {
+  const panel = document.getElementById('user-form-panel');
+  const isEdit = !!existing;
+  const aksesAll = !existing || existing.akses === 'ALL';
+  const selectedWilayah = (existing && existing.akses !== 'ALL') ? String(existing.akses).split(';').map(function(s){return s.trim();}) : [];
+
+  let wilayahChecks = [PROVINSI_LABEL].concat(KABKOTA_LIST).map(function (w) {
+    const checked = selectedWilayah.indexOf(w) !== -1 ? 'checked' : '';
+    return '<label class="wilayah-check"><input type="checkbox" value="' + esc(w) + '" ' + checked + '> ' + w + '</label>';
+  }).join('');
+
+  let html = '<div class="panel" style="border-color:#3B82F6;">';
+  html += '<h3>' + (isEdit ? 'Edit Pengguna: ' + existing.username : 'Tambah Pengguna Baru') + '</h3>';
+  html += '<div class="form-row"><label>Username</label><input type="text" id="uf-username" value="' + (isEdit ? existing.username : '') + '" ' + (isEdit ? '' : '') + '></div>';
+  html += '<div class="form-row"><label>Nama Lengkap</label><input type="text" id="uf-nama" value="' + (isEdit ? existing.nama : '') + '"></div>';
+  html += '<div class="form-row"><label>Password ' + (isEdit ? '(kosongkan jika tidak diubah)' : '') + '</label><input type="text" id="uf-password" placeholder="' + (isEdit ? '••••••••' : 'Password baru') + '"></div>';
+  html += '<div class="form-row"><label>Role</label><select id="uf-role" onchange="onRoleChange()">' +
+    '<option value="user_reguler" ' + (existing && existing.role === 'user_reguler' ? 'selected' : '') + '>User Reguler</option>' +
+    '<option value="admin" ' + (existing && existing.role === 'admin' ? 'selected' : '') + '>Admin</option>' +
+    '</select></div>';
+  html += '<div class="form-row"><label>Status</label><select id="uf-status">' +
+    '<option value="aktif" ' + (!existing || existing.status !== 'nonaktif' ? 'selected' : '') + '>Aktif</option>' +
+    '<option value="nonaktif" ' + (existing && existing.status === 'nonaktif' ? 'selected' : '') + '>Nonaktif</option>' +
+    '</select></div>';
+
+  html += '<div class="form-row" id="uf-akses-block">' +
+    '<label>Hak Akses Wilayah (Data Agregat Kependudukan)</label>' +
+    '<label class="wilayah-check" style="font-weight:700;"><input type="checkbox" id="uf-akses-all" onchange="toggleAksesAll()" ' + (aksesAll ? 'checked' : '') + '> Akses semua wilayah</label>' +
+    '<div id="uf-wilayah-list" class="wilayah-list" style="' + (aksesAll ? 'display:none;' : '') + '">' + wilayahChecks + '</div>' +
+    '</div>';
+
+  html += '<div style="display:flex;gap:10px;margin-top:6px;">' +
+    '<button class="btn-primary" style="width:auto;padding:10px 18px;" onclick="submitUserForm(' + (isEdit ? "'" + esc(existing.username) + "'" : 'null') + ')">Simpan</button>' +
+    '<button class="btn-sm" onclick="document.getElementById(\'user-form-panel\').innerHTML=\'\'">Batal</button>' +
+    '</div>';
+  html += '</div>';
+
+  panel.innerHTML = html;
+  onRoleChange();
+  panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+}
+
+function onRoleChange() {
+  const role = document.getElementById('uf-role').value;
+  document.getElementById('uf-akses-block').style.display = (role === 'admin') ? 'none' : 'block';
+}
+function toggleAksesAll() {
+  const all = document.getElementById('uf-akses-all').checked;
+  document.getElementById('uf-wilayah-list').style.display = all ? 'none' : 'grid';
+}
+
+function submitUserForm(originalUsername) {
+  const username = document.getElementById('uf-username').value.trim();
+  const nama = document.getElementById('uf-nama').value.trim();
+  const password = document.getElementById('uf-password').value.trim();
+  const role = document.getElementById('uf-role').value;
+  const status = document.getElementById('uf-status').value;
+  const aksesAll = document.getElementById('uf-akses-all').checked;
+
+  if (!username) { showToast('Username wajib diisi.', 'error'); return; }
+  if (!originalUsername && !password) { showToast('Password wajib diisi untuk pengguna baru.', 'error'); return; }
+
+  let akses = 'ALL';
+  if (!aksesAll && role !== 'admin') {
+    akses = Array.prototype.slice.call(document.querySelectorAll('#uf-wilayah-list input:checked')).map(function (c) { return c.value; });
+    if (!akses.length) { showToast('Pilih minimal satu wilayah, atau centang "Akses semua wilayah".', 'error'); return; }
+  }
+
+  const userData = { username: username, nama: nama, password: password, role: role, status: status, akses: akses };
+
+  google.script.run
+    .withSuccessHandler(function (res) {
+      if (res.success) {
+        showToast('Data pengguna berhasil disimpan.', 'success');
+        renderUserManagement();
+      } else {
+        showToast(res.message, 'error');
+      }
+    })
+    .withFailureHandler(function (err) { showToast('Gagal: ' + err.message, 'error'); })
+    .saveUser(SESSION.username, userData, !!originalUsername, originalUsername);
+}
+
+function doDeleteUser(username) {
+  if (!confirm('Hapus pengguna "' + username + '"? Akun ini tidak akan bisa login lagi.')) return;
+  google.script.run
+    .withSuccessHandler(function (res) {
+      if (res.success) { showToast('Pengguna dihapus.', 'success'); renderUserManagement(); }
+      else showToast(res.message, 'error');
+    })
+    .withFailureHandler(function (err) { showToast('Gagal: ' + err.message, 'error'); })
+    .deleteUser(SESSION.username, username);
+}
+
+/* ---------------- LIHAT & UNDUH DOKUMEN ---------------- */
+let currentPreviewFileId = null;
+let currentPreviewName = null;
+let currentSheetsData = null;
+
+function isExcelMime(mime, name) {
+  mime = mime || '';
+  name = (name || '').toLowerCase();
+  if (mime.indexOf('spreadsheetml') !== -1) return true;           // .xlsx
+  if (mime === 'application/vnd.ms-excel') return true;             // .xls
+  if (mime === 'application/vnd.google-apps.spreadsheet') return true;
+  return /\.(xlsx|xls)$/.test(name);
+}
+
+function previewFile(fileId, mime, name) {
+  currentPreviewFileId = fileId;
+  currentPreviewName = name;
+  openModal(name || 'Pratinjau Dokumen', true);
+
+  if (isExcelMime(mime, name)) {
+    google.script.run
+      .withSuccessHandler(function (res) {
+        if (!res.success) {
+          closeModal();
+          showToast(res.message, 'error');
+          if (res.tooLarge && res.url) window.open(res.url, '_blank');
+          return;
+        }
+        renderSpreadsheetPreview(res);
+      })
+      .withFailureHandler(function (err) { closeModal(); showToast('Gagal memuat pratinjau: ' + err.message, 'error'); })
+      .getSpreadsheetPreview(SESSION.username, fileId);
+    return;
+  }
+
+  google.script.run
+    .withSuccessHandler(function (res) {
+      if (!res.success) {
+        closeModal();
+        showToast(res.message, 'error');
+        if (res.tooLarge && res.url) window.open(res.url, '_blank');
+        return;
+      }
+      renderPreview(res);
+    })
+    .withFailureHandler(function (err) { closeModal(); showToast('Gagal memuat pratinjau: ' + err.message, 'error'); })
+    .getFileBlob(SESSION.username, fileId);
+}
+
+function renderPreview(res) {
+  const mime = res.mimeType || '';
+  const dataUrl = 'data:' + mime + ';base64,' + res.base64;
+  let body;
+
+  if (mime.indexOf('image/') === 0) {
+    body = '<img src="' + dataUrl + '" style="max-width:100%;max-height:68vh;display:block;margin:0 auto;border-radius:6px;">';
+  } else if (mime === 'application/pdf') {
+    body = '<iframe src="' + dataUrl + '" style="width:100%;height:68vh;border:none;border-radius:6px;background:#fff;"></iframe>';
+  } else if (mime.indexOf('text/') === 0 || mime === 'application/json') {
+    body = '<div class="preview-text">' + escapeHtml(decodeUtf8Base64(res.base64)).slice(0, 20000) + '</div>';
+  } else {
+    body = '<div class="empty-state"><div class="big">📄</div>Pratinjau langsung tidak didukung untuk tipe file ini.<br>Silakan unduh dokumen untuk membukanya.</div>';
+  }
+
+  document.getElementById('modal-title').textContent = res.name;
+  document.getElementById('modal-body').innerHTML = body;
+  setModalFooter();
+}
+
+function renderSpreadsheetPreview(res) {
+  currentSheetsData = res.sheets;
+  document.getElementById('modal-title').textContent = res.name;
+  renderSheetTable(0);
+  setModalFooter();
+}
+
+function renderSheetTable(idx) {
+  const sheets = currentSheetsData;
+  if (!sheets || !sheets.length) {
+    document.getElementById('modal-body').innerHTML = '<div class="empty-state">Sheet kosong.</div>';
+    return;
+  }
+  let tabsHtml = '';
+  if (sheets.length > 1) {
+    tabsHtml = '<div class="sheet-tabs">' + sheets.map(function (s, i) {
+      return '<button class="sheet-tab' + (i === idx ? ' active' : '') + '" onclick="renderSheetTable(' + i + ')">' + escapeHtml(s.name) + '</button>';
+    }).join('') + '</div>';
+  }
+  const rows = sheets[idx].rows;
+  let tableHtml;
+  if (!rows.length) {
+    tableHtml = '<div class="empty-state">Sheet ini kosong.</div>';
+  } else {
+    tableHtml = '<div class="sheet-table-wrap"><table class="sheet-table"><tbody>';
+    rows.forEach(function (row, r) {
+      tableHtml += '<tr>' + row.map(function (cell) {
+        const tag = r === 0 ? 'th' : 'td';
+        return '<' + tag + '>' + escapeHtml(cell) + '</' + tag + '>';
+      }).join('') + '</tr>';
+    });
+    tableHtml += '</tbody></table></div>';
+  }
+  document.getElementById('modal-body').innerHTML = tabsHtml + tableHtml;
+}
+
+function setModalFooter() {
+  document.getElementById('modal-foot').innerHTML =
+    '<button class="btn-sm" onclick="closeModal()">Tutup</button>' +
+    '<button class="btn-primary" style="width:auto;padding:9px 18px;" onclick="downloadCurrentPreview()">Unduh Dokumen</button>';
+}
+
+function downloadCurrentPreview() {
+  if (!currentPreviewFileId) return;
+  downloadFile(currentPreviewFileId, currentPreviewName);
+}
+
+function downloadFile(fileId, fallbackName) {
+  showToast('Menyiapkan unduhan...', '');
+  google.script.run
+    .withSuccessHandler(function (res) {
+      if (!res.success) {
+        if (res.tooLarge && res.url) { window.open(res.url, '_blank'); }
+        showToast(res.message, 'error');
+        return;
+      }
+      triggerBrowserDownload(res.base64, res.mimeType, res.name || fallbackName);
+      showToast('Unduhan dimulai.', 'success');
+    })
+    .withFailureHandler(function (err) { showToast('Gagal mengunduh: ' + err.message, 'error'); })
+    .getFileBlob(SESSION.username, fileId);
+}
+
+function base64ToBytes(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+function decodeUtf8Base64(base64) {
+  return new TextDecoder('utf-8').decode(base64ToBytes(base64));
+}
+function triggerBrowserDownload(base64, mime, filename) {
+  const bytes = base64ToBytes(base64);
+  const blob = new Blob([bytes], { type: mime || 'application/octet-stream' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = filename || 'dokumen';
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(function () { URL.revokeObjectURL(url); }, 4000);
+}
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+/* ---------------- MODAL ---------------- */
+function openModal(title, loading) {
+  document.getElementById('modal-title').textContent = title;
+  document.getElementById('modal-body').innerHTML = loading ? loaderInline('Memuat dokumen...') : '';
+  document.getElementById('modal-foot').innerHTML = '';
+  document.getElementById('preview-modal').style.display = 'flex';
+}
+function closeModal() {
+  document.getElementById('preview-modal').style.display = 'none';
+  currentPreviewFileId = null;
+  currentPreviewName = null;
+  currentSheetsData = null;
+}
+
+/* ---------------- PENGATURAN APLIKASI (ADMIN) — LOGO ---------------- */
+function renderSettings() {
+  const main = document.getElementById('main-content');
+  const cachedLogo = sessionStorage.getItem('sikondata_logo');
+  const logoRes = cachedLogo ? JSON.parse(cachedLogo) : null;
+
+  let html = '<div class="panel" style="max-width:640px;">';
+  html += '<h3>Logo Instansi</h3>';
+  html += '<p style="font-size:12.5px;color:#5B6B77;margin:-6px 0 16px;">Logo ini akan tampil di halaman login dan sidebar aplikasi. Format PNG/JPG/SVG/WEBP, maksimal 2 MB.</p>';
+
+  html += '<div style="display:flex;gap:20px;align-items:flex-start;">';
+  html += '<div class="logo-preview-box" id="logo-preview-box">' +
+    (logoRes && logoRes.success
+      ? '<img src="data:' + logoRes.mimeType + ';base64,' + logoRes.base64 + '" alt="Logo saat ini">'
+      : '<div class="placeholder">Belum ada logo</div>') +
+    '</div>';
+
+  html += '<div style="flex:1;">';
+  html += '<div class="dropzone" id="logo-dropzone">Klik untuk pilih gambar, atau seret ke sini</div>';
+  html += '<input type="file" id="logo-file-input" accept="image/png,image/jpeg,image/svg+xml,image/webp,image/gif" style="display:none;">';
+  html += '<div style="display:flex;gap:10px;margin-top:14px;">' +
+    '<button class="btn-primary" style="width:auto;padding:9px 18px;" id="logo-save-btn" onclick="doUploadLogo()" disabled>Simpan Logo</button>' +
+    '<button class="btn-sm danger" onclick="doRemoveLogo()">Hapus Logo</button>' +
+    '</div>';
+  html += '</div>';
+  html += '</div>';
+  html += '</div>';
+
+  main.innerHTML = html;
+  bindLogoWidgets();
+}
+
+let selectedLogoFile = null;
+
+function bindLogoWidgets() {
+  const dz = document.getElementById('logo-dropzone');
+  const input = document.getElementById('logo-file-input');
+  dz.addEventListener('click', function () { input.click(); });
+  input.addEventListener('change', function (e) { setLogoFile(e.target.files[0]); });
+  dz.addEventListener('dragover', function (e) { e.preventDefault(); dz.classList.add('drag'); });
+  dz.addEventListener('dragleave', function () { dz.classList.remove('drag'); });
+  dz.addEventListener('drop', function (e) {
+    e.preventDefault(); dz.classList.remove('drag');
+    if (e.dataTransfer.files[0]) setLogoFile(e.dataTransfer.files[0]);
+  });
+}
+
+function setLogoFile(file) {
+  if (!file) return;
+  selectedLogoFile = file;
+  document.getElementById('logo-dropzone').textContent = '📎 ' + file.name + ' — klik "Simpan Logo" untuk mengunggah';
+  document.getElementById('logo-save-btn').disabled = false;
+
+  const reader = new FileReader();
+  reader.onload = function () {
+    document.getElementById('logo-preview-box').innerHTML = '<img src="' + reader.result + '" alt="Pratinjau logo">';
+  };
+  reader.readAsDataURL(file);
+}
+
+function doUploadLogo() {
+  if (!selectedLogoFile) return;
+  const btn = document.getElementById('logo-save-btn');
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner"></span> Mengunggah...';
+
+  const reader = new FileReader();
+  reader.onload = function () {
+    const base64 = reader.result.split(',')[1];
+    google.script.run
+      .withSuccessHandler(function (res) {
+        btn.disabled = false;
+        btn.innerHTML = 'Simpan Logo';
+        if (res.success) {
+          showToast('Logo berhasil diperbarui.', 'success');
+          sessionStorage.removeItem('sikondata_logo');
+          loadAppLogo();
+          renderSettings();
+        } else {
+          showToast(res.message, 'error');
+        }
+      })
+      .withFailureHandler(function (err) {
+        btn.disabled = false; btn.innerHTML = 'Simpan Logo';
+        showToast('Gagal mengunggah logo: ' + err.message, 'error');
+      })
+      .uploadLogo(SESSION.username, {
+        base64: base64, name: selectedLogoFile.name, mimeType: selectedLogoFile.type || 'image/png'
+      });
+  };
+  reader.readAsDataURL(selectedLogoFile);
+}
+
+function doRemoveLogo() {
+  if (!confirm('Hapus logo instansi dan kembalikan ke tampilan bawaan?')) return;
+  google.script.run
+    .withSuccessHandler(function (res) {
+      if (res.success) {
+        showToast('Logo dihapus.', 'success');
+        sessionStorage.removeItem('sikondata_logo');
+        ['login-mark', 'sidebar-mark'].forEach(function (id) {
+          const el = document.getElementById(id);
+          if (el) el.textContent = 'SK';
+        });
+        selectedLogoFile = null;
+        renderSettings();
+      } else {
+        showToast(res.message, 'error');
+      }
+    })
+    .withFailureHandler(function (err) { showToast('Gagal: ' + err.message, 'error'); })
+    .removeLogo(SESSION.username);
+}
+
+/* ---------------- UTIL UI ---------------- */
+function loaderInline(msg) {
+  return '<div class="empty-state"><div class="spinner" style="width:22px;height:22px;border-color:#BFD6FF;border-top-color:#1D4ED8;"></div><br>' + msg + '</div>';
+}
+function errorBox(msg) {
+  return '<div class="panel"><div class="login-error" style="display:block;">Gagal memuat data: ' + msg + '</div></div>';
+}
+function formatSize(bytes) {
+  if (!bytes) return '0 KB';
+  const kb = bytes / 1024;
+  if (kb < 1024) return kb.toFixed(0) + ' KB';
+  return (kb / 1024).toFixed(1) + ' MB';
+}
+function formatDate(d) {
+  const dt = new Date(d);
+  return dt.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
+}
+function showToast(msg, type) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = 'toast' + (type ? ' ' + type : '');
+  t.style.display = 'block';
+  clearTimeout(window.__toastTimer);
+  window.__toastTimer = setTimeout(function () { t.style.display = 'none'; }, 3500);
+}
+function showFullLoader(msg) {
+  let el = document.getElementById('full-loader');
+  if (!el) { el = document.createElement('div'); el.id = 'full-loader'; el.className = 'loader-full'; document.body.appendChild(el); }
+  el.innerHTML = '<div class="spin-big"></div>' + msg;
+  el.style.display = 'flex';
+}
+function hideFullLoader() {
+  const el = document.getElementById('full-loader');
+  if (el) el.style.display = 'none';
+}
+</script>
