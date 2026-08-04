@@ -261,7 +261,7 @@ function handleServerError(err) {
   showToast('Kesalahan server: ' + err.message, 'error');
 }
 
-function canAccessWilayah(wilayah) {
+function canAccessWilayah() {
   return SESSION.akses === 'ALL' || (Array.isArray(SESSION.akses) && SESSION.akses.indexOf(wilayah) !== -1);
 }
 
